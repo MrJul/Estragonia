@@ -1,12 +1,15 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
+using System.IO;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Input.Platform;
 using Avalonia.Input.Raw;
 using Avalonia.Platform;
+using Avalonia.Platform.Storage;
+using Avalonia.Platform.Surfaces;
 using Godot;
 using JLeb.Estragonia.Input;
 using AvCompositor = Avalonia.Rendering.Composition.Compositor;
@@ -34,7 +37,7 @@ internal sealed class GodotTopLevelImpl : ITopLevelImpl {
 	public double RenderScaling { get; private set; } = 1.0;
 
 	double ITopLevelImpl.DesktopScaling
-		=> 1.0;
+		=> RenderScaling;
 
 	IPlatformHandle? ITopLevelImpl.Handle
 		=> null;
@@ -70,7 +73,7 @@ internal sealed class GodotTopLevelImpl : ITopLevelImpl {
 
 	public Action<WindowTransparencyLevel>? TransparencyLevelChanged { get; set; }
 
-	IEnumerable<object> ITopLevelImpl.Surfaces
+	IPlatformRenderSurface[] ITopLevelImpl.Surfaces
 		=> GetOrCreateSurfaces();
 
 	AcrylicPlatformCompensationLevels ITopLevelImpl.AcrylicCompensationLevels
@@ -97,8 +100,8 @@ internal sealed class GodotTopLevelImpl : ITopLevelImpl {
 	public GodotSkiaSurface GetOrCreateSurface()
 		=> _surface ??= CreateSurface();
 
-	private IEnumerable<object> GetOrCreateSurfaces()
-		=> new object[] { GetOrCreateSurface() };
+	private IPlatformRenderSurface[] GetOrCreateSurfaces()
+		=> [GetOrCreateSurface()];
 
 	[SuppressMessage("ReSharper", "CompareOfFloatsByEqualityOperator", Justification = "Doesn't affect correctness")]
 	public void SetRenderSize(PixelSize renderSize, double renderScaling) {
@@ -136,8 +139,12 @@ internal sealed class GodotTopLevelImpl : ITopLevelImpl {
 			Resized?.Invoke(ClientSize, hasScalingChanged ? WindowResizeReason.DpiChange : WindowResizeReason.Unspecified);
 	}
 
-	public void OnDraw(Rect rect)
-		=> Paint?.Invoke(rect);
+	public void OnDraw(Rect rect) {
+		if (_isDisposed)
+			return;
+
+		Paint?.Invoke(rect);
+	}
 
 	public bool OnMouseMotion(InputEventMouseMotion inputEvent, ulong timestamp) {
 		_lastMouseDeviceId = inputEvent.Device;
@@ -352,8 +359,73 @@ internal sealed class GodotTopLevelImpl : ITopLevelImpl {
 		return args.Handled;
 	}
 
+	/// <summary>
+	/// Handles files dropped from the OS onto the Godot window.
+	/// First sends DragLeave to end any hover session, then
+	/// synthesizes DragEnter → DragOver → Drop with real file data.
+	/// </summary>
+	public bool OnFilesDropped(string[] files, Vector2 position, ulong timestamp) {
+		if (_inputRoot is null || Input is not { } input)
+			return false;
+
+		var point = position.ToAvaloniaPoint() / RenderScaling;
+		var modifiers = InputModifiersProvider.GetRawInputModifiers();
+		var device = AvaloniaLocator.Current.GetRequiredService<IDragDropDevice>();
+
+		// Build IDataTransfer from the dropped file paths.
+		// Validate each path exists on the filesystem before creating storage items
+		// to prevent processing invalid or potentially malicious paths.
+		var dataTransfer = new DataTransfer();
+		foreach (var filePath in files) {
+			if (String.IsNullOrWhiteSpace(filePath))
+				continue;
+
+			// Only accept absolute paths from OS drag-drop
+			if (!System.IO.Path.IsPathRooted(filePath))
+				continue;
+
+			try {
+				IStorageItem storageItem = Directory.Exists(filePath)
+					? new BclStorageFolder(new DirectoryInfo(filePath))
+					: File.Exists(filePath)
+						? new BclStorageFile(new FileInfo(filePath))
+						: null!; // Skip paths that no longer exist
+				if (storageItem is null)
+					continue;
+				dataTransfer.Add(DataTransferItem.CreateFile(storageItem));
+			} catch (ArgumentException) {
+				// Invalid path characters — skip
+			} catch (System.Security.SecurityException) {
+				// No access to path — skip
+			} catch (NotSupportedException) {
+				// Path format not supported — skip
+			}
+		}
+
+		if (dataTransfer.Items.Count == 0)
+			return false;
+
+		// Synthesize DragEnter → DragOver → Drop sequence
+		var enterArgs = new RawDragEvent(device, RawDragEventType.DragEnter, _inputRoot, point, dataTransfer, DragDropEffects.Copy | DragDropEffects.Link, modifiers);
+		input(enterArgs);
+
+		var overArgs = new RawDragEvent(device, RawDragEventType.DragOver, _inputRoot, point, dataTransfer, DragDropEffects.Copy | DragDropEffects.Link, modifiers);
+		input(overArgs);
+
+		var dropArgs = new RawDragEvent(device, RawDragEventType.Drop, _inputRoot, point, dataTransfer, DragDropEffects.Copy | DragDropEffects.Link, modifiers);
+		input(dropArgs);
+
+		return dropArgs.Handled;
+	}
+
 	void ITopLevelImpl.SetInputRoot(IInputRoot inputRoot)
 		=> _inputRoot = inputRoot;
+
+	/// <summary>
+	/// Exposes the current <see cref="IInputRoot"/> for use by <see cref="GodotWindowImpl"/>.
+	/// Avoids reflection into this class's private fields.
+	/// </summary>
+	internal IInputRoot? InputRoot => _inputRoot;
 
 	Point ITopLevelImpl.PointToClient(PixelPoint point)
 		=> point.ToPoint(RenderScaling);
@@ -374,12 +446,10 @@ internal sealed class GodotTopLevelImpl : ITopLevelImpl {
 		=> null;
 
 	void ITopLevelImpl.SetTransparencyLevelHint(IReadOnlyList<WindowTransparencyLevel> transparencyLevels) {
-		foreach (var transparencyLevel in transparencyLevels) {
-			if (transparencyLevel == WindowTransparencyLevel.Transparent || transparencyLevel == WindowTransparencyLevel.None) {
-				TransparencyLevel = transparencyLevel;
-				return;
-			}
-		}
+		// Overlay windows are always composited onto the host control's texture,
+		// so we force Transparent level regardless of what Avalonia requests.
+		// This prevents PART_TransparencyFallback from showing an opaque white background.
+		TransparencyLevel = WindowTransparencyLevel.Transparent;
 	}
 
 	void ITopLevelImpl.SetFrameThemeVariant(PlatformThemeVariant themeVariant) {

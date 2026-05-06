@@ -6,3 +6,9 @@ obj/
 /_ReSharper.Caches/
 *.user
 *.blend1
+*.import
+*.csproj.old
+*.uid
+tests/
+export_presets.cfg
+samples/PlatformDemo/

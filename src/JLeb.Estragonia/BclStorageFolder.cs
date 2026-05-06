@@ -59,7 +59,7 @@ internal sealed class BclStorageFolder : IStorageBookmarkFolder {
 			.AsAsyncEnumerable();
 
 	public Task<string?> SaveBookmarkAsync()
-		=> Task.FromResult<string?>(DirectoryInfo.FullName);
+		=> DirectoryInfo.Exists ? Task.FromResult<string?>(DirectoryInfo.FullName) : Task.FromResult<string?>(null);
 
 	public Task ReleaseBookmarkAsync()
 		=> Task.CompletedTask;
@@ -68,6 +68,14 @@ internal sealed class BclStorageFolder : IStorageBookmarkFolder {
 	}
 
 	public Task DeleteAsync() {
+		if (!DirectoryInfo.Exists)
+			throw new DirectoryNotFoundException($"Directory not found: {DirectoryInfo.FullName}");
+
+		// Guard against deleting root or system directories
+		var fullPath = System.IO.Path.GetFullPath(DirectoryInfo.FullName);
+		if (fullPath.Length <= 3) // "C:\" etc.
+			throw new UnauthorizedAccessException($"Refusing to delete root directory: {fullPath}");
+
 		DirectoryInfo.Delete(true);
 		return Task.CompletedTask;
 	}
@@ -96,6 +104,24 @@ internal sealed class BclStorageFolder : IStorageBookmarkFolder {
 		var newFolder = DirectoryInfo.CreateSubdirectory(name);
 
 		return Task.FromResult<IStorageFolder?>(new BclStorageFolder(newFolder));
+	}
+
+	public Task<IStorageFolder?> GetFolderAsync(string name) {
+		var path = System.IO.Path.Combine(DirectoryInfo.FullName, name);
+		var dir = new DirectoryInfo(path);
+
+		return Task.FromResult<IStorageFolder?>(
+			dir.Exists ? new BclStorageFolder(dir) : null
+		);
+	}
+
+	public Task<IStorageFile?> GetFileAsync(string name) {
+		var path = System.IO.Path.Combine(DirectoryInfo.FullName, name);
+		var file = new FileInfo(path);
+
+		return Task.FromResult<IStorageFile?>(
+			file.Exists ? new BclStorageFile(file) : null
+		);
 	}
 
 }
